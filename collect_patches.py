@@ -32,8 +32,6 @@ import csv
 import json
 import os
 
-from datasets import load_dataset
-
 from count_check_patches import BUGS as CHECK_BUGS
 
 OUT = "results/critique_input/patches.jsonl"
@@ -87,6 +85,7 @@ def final_patch(run, samples, rescue, bug):
 
 def load_rows(dataset, cache={}):
     if dataset not in cache:
+        from datasets import load_dataset   # imported here so bug_tracker.py can reuse this file
         cache[dataset] = {r["instance_id"]: r for r in load_dataset(dataset, split="test")}
     return cache[dataset]
 
