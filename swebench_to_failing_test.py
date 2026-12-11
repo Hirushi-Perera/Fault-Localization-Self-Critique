@@ -68,8 +68,13 @@ def replay_script(eval_sh, test_files):
             for p in test_files:
                 out.append(f"echo \"{FILE_MARK}{p} $(base64 -w0 '{p}' 2>/dev/null)\"")
             after_tests = False
-        if re.match(r"^(python -m )?pytest\b", line) and "--tb=" not in line:
-            line = re.sub(r"^((?:python -m )?pytest)\b", r"\1 --tb=native", line)
+        if re.match(r"^(python -m )?pytest\b", line):
+            if "--tb=" in line:                    # astropy's eval.sh asks for --tb=no
+                line = re.sub(r"--tb=\S+", "--tb=native", line)
+            else:
+                line = re.sub(r"^((?:python -m )?pytest)\b", r"\1 --tb=native", line)
+        elif line.startswith("tox ") and " -- " in line and "--tb=" not in line:
+            line = line.replace(" -- ", " -- --tb=native ", 1)   # sphinx runs pytest via tox
         if line.startswith("echo \">>>>> Test Exit Code"):
             after_tests = True
         out.append(line)
@@ -135,6 +140,9 @@ def pytest_failures(test_out):
         body = re.split(r"(?m)^(-{3,} Captured|={3,} )", body)[0]
         if "Traceback (most recent call last)" in body:
             res.setdefault(m.group(1).strip(), (body.strip("\n"), None, None))
+        elif re.search(r'(?m)^\s*File "', body):   # sympy's bin/test: frames, no header line
+            res.setdefault(m.group(1).strip(),
+                           ("Traceback (most recent call last):\n" + body.strip("\n"), None, None))
     return res
 
 
@@ -147,6 +155,12 @@ def match_failures(f2p, failures, kind):
                 out[t] = failures[t]
             continue
         path, *names = t.split("::")
+        if not names:        # sympy ids are bare test names; its block titles read path.py:test
+            for title, val in failures.items():
+                if title == t or title.rsplit(":", 1)[-1] == t:
+                    out[t] = (val[0], title.replace(".py:", ".py::", 1), None)
+                    break
+            continue
         dotted = ".".join(names)
         for title, val in failures.items():
             if title == dotted or title == names[-1] or dotted.endswith("." + title):
@@ -183,6 +197,8 @@ def node_for(test_id, name, cls, tb, kind, files):
     """A pytest-style node id (path::Class::test) for the report, like BugsInPy's: the
     test file is the call-stack frame running the test, else the patched test file that
     defines both the class and the method."""
+    if kind != "django" and name and "::" in name:  # sympy: path::test from the block title
+        return name
     if kind != "django" or name is None:          # pytest id, or a whole test module
         return test_id
     for m in re.finditer(r'File "([^"]+)", line \d+, in (\w+)', tb):
@@ -241,43 +257,56 @@ def main():
         with open(path, encoding="utf-8") as f:
             kept = [json.loads(l) for l in f if l.strip()]
 
-    for iid in args.instance_ids:
-        row = dict(rows[iid])
-        kind = "django" if row["repo"] == "django/django" else "pytest"
-        f2p = row["FAIL_TO_PASS"]
-        f2p = json.loads(f2p) if isinstance(f2p, str) else list(f2p)
-        script = replay_script(find_eval_script(args.logs, iid), patch_files(row["test_patch"]))
-        test_out, files = split_output(run_in_image(iid, script))
-        failures = django_failures(test_out) if kind == "django" else pytest_failures(test_out)
-        matched = match_failures(f2p, failures, kind)
-        if not matched and kind == "django":
-            matched = runner_crash(f2p, test_out)
-            if matched:
-                print(f"   {iid}: the test runner crashed (no per-test failure block); "
-                      f"its call stack is reported for {list(matched)[0]}")
-        if not matched:
-            print(f"!! {iid}: none of the FAIL_TO_PASS tests failed with a traceback - skipped")
-            continue
-        missing = [t for t in f2p if t not in matched]
-        if all(k.endswith(".py") for k in matched):      # start-up crash: whole module
-            missing = []
-        results = []
-        for t, (tb, name, cls) in matched.items():
-            node = node_for(t, name, cls, tb, kind, files) or t
-            results.append((node, tb))
-        row["problem_statement"] = build_report(results, files)
-        row["hints_text"] = ""
-        row["problem_statement_source"] = ("AutoFL-style failing-test report (Kang et al., "
-                                           "FSE 2024), replacing the SWE-bench issue text")
-        row["report_tests"] = json.dumps([n for n, _ in results])
-        kept = [r for r in kept if r["instance_id"] != iid] + [row]
-        print(f"OK {iid}: {len(matched)}/{len(f2p)} FAIL_TO_PASS tests in the report"
-              + (f" (no traceback for {len(missing)})" if missing else ""))
+    def save():
+        with open(path, "w", encoding="utf-8") as f:
+            for r in kept:
+                f.write(json.dumps(r) + "\n")
 
-    with open(path, "w", encoding="utf-8") as f:
-        for r in kept:
-            f.write(json.dumps(r) + "\n")
+    for iid in args.instance_ids:
+        try:                     # one bug failing must not lose the rest of the batch
+            kept = one_bug(iid, rows, args, kept)
+        except (Exception, SystemExit) as e:
+            print(f"!! {iid}: error - {type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ''}")
+            continue
+        save()                   # after every bug, so a crash later keeps what is done
+    save()
     print(f"\n{len(kept)} bug(s) in {path}")
+
+
+def one_bug(iid, rows, args, kept):
+    """Build one bug's report; returns the updated list of rows (unchanged if skipped)."""
+    row = dict(rows[iid])
+    kind = "django" if row["repo"] == "django/django" else "pytest"
+    f2p = row["FAIL_TO_PASS"]
+    f2p = json.loads(f2p) if isinstance(f2p, str) else list(f2p)
+    script = replay_script(find_eval_script(args.logs, iid), patch_files(row["test_patch"]))
+    test_out, files = split_output(run_in_image(iid, script))
+    failures = django_failures(test_out) if kind == "django" else pytest_failures(test_out)
+    matched = match_failures(f2p, failures, kind)
+    if not matched and kind == "django":
+        matched = runner_crash(f2p, test_out)
+        if matched:
+            print(f"   {iid}: the test runner crashed (no per-test failure block); "
+                  f"its call stack is reported for {list(matched)[0]}")
+    if not matched:
+        print(f"!! {iid}: none of the FAIL_TO_PASS tests failed with a traceback - skipped")
+        return kept
+    missing = [t for t in f2p if t not in matched]
+    if all(k.endswith(".py") for k in matched):      # start-up crash: whole module
+        missing = []
+    results = []
+    for t, (tb, name, cls) in matched.items():
+        node = node_for(t, name, cls, tb, kind, files) or t
+        results.append((node, tb))
+    row["problem_statement"] = build_report(results, files)
+    row["hints_text"] = ""
+    row["problem_statement_source"] = ("AutoFL-style failing-test report (Kang et al., "
+                                       "FSE 2024), replacing the SWE-bench issue text")
+    row["report_tests"] = json.dumps([n for n, _ in results])
+    kept = [r for r in kept if r["instance_id"] != iid] + [row]
+    print(f"OK {iid}: {len(matched)}/{len(f2p)} FAIL_TO_PASS tests in the report"
+          + (f" (no traceback for {len(missing)})" if missing else ""))
+    return kept
 
 
 if __name__ == "__main__":
